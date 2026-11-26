@@ -293,6 +293,76 @@ describe('MCP server (/mcp, stateless Streamable HTTP)', () => {
     }
   });
 
+  it('ask_freellmapi rejects bad images before any provider call', async () => {
+    const cases: Array<[string, string]> = [
+      ['data:image/png;base64,!!!notbase64', 'expected data:image'],
+      ['data:image/png;base64,' + Buffer.from('hello world').toString('base64'), 'only PNG, JPEG, WebP and GIF'],
+      ['http://example.com/a.png', 'only https://'],
+      ['https://127.0.0.1/a.png', 'URL blocked'],
+      ['https://169.254.169.254/latest', 'URL blocked'],
+    ];
+    for (const [image, expected] of cases) {
+      const { body } = await rpc({
+        jsonrpc: '2.0', id: 73, method: 'tools/call',
+        params: { name: 'ask_freellmapi', arguments: { prompt: 'Describe.', images: [image] } },
+      });
+      expect(body.result.isError).toBe(true);
+      expect(body.result.content[0].text).toContain(expected);
+    }
+    const tooMany = await rpc({
+      jsonrpc: '2.0', id: 74, method: 'tools/call',
+      params: { name: 'ask_freellmapi', arguments: { prompt: 'Describe.', images: ['a', 'b', 'c', 'd', 'e'] } },
+    });
+    expect(tooMany.body.result.content[0].text).toContain('Invalid ask_freellmapi arguments');
+  });
+
+  it('ask_freellmapi forwards images as image_url content blocks to a vision model', async () => {
+    const db = getDb();
+    const vision = db.prepare(`
+      SELECT platform, model_id FROM models
+      WHERE supports_vision = 1 AND enabled = 1 AND platform = 'openrouter' LIMIT 1
+    `).get() as { platform: string; model_id: string } | undefined;
+    expect(vision).toBeTruthy();
+    const encrypted = encrypt('test-provider-key');
+    const inserted = db.prepare(`
+      INSERT INTO api_keys (platform, label, encrypted_key, iv, auth_tag, status, enabled)
+      VALUES ('openrouter', 'mcp-vision-test', ?, ?, ?, 'healthy', 1)
+    `).run(encrypted.encrypted, encrypted.iv, encrypted.authTag);
+
+    // 1x1 PNG
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
+    let upstreamBody: any = null;
+    const originalFetch = global.fetch;
+    vi.spyOn(global, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('openrouter.ai')) {
+        upstreamBody = JSON.parse(String(init?.body ?? 'null'));
+        return new Response(JSON.stringify({
+          id: 'chatcmpl-mcp-vision', object: 'chat.completion', created: 1, model: vision!.model_id,
+          choices: [{ index: 0, message: { role: 'assistant', content: 'A single pixel.' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return originalFetch(input, init);
+    });
+
+    try {
+      const { body } = await rpc({
+        jsonrpc: '2.0', id: 75, method: 'tools/call',
+        params: { name: 'ask_freellmapi', arguments: { prompt: 'What is this?', images: [`data:image/png;base64,${png}`] } },
+      });
+      expect(body.result.isError).toBeUndefined();
+      expect(toolResultJson(body).answer).toBe('A single pixel.');
+      const user = upstreamBody.messages.find((m: any) => m.role === 'user');
+      expect(Array.isArray(user.content)).toBe(true);
+      expect(user.content[0]).toMatchObject({ type: 'text', text: 'What is this?' });
+      expect(user.content.some((b: any) => b.type === 'image_url' && String(b.image_url?.url).startsWith('data:image/png;base64,'))).toBe(true);
+    } finally {
+      vi.restoreAllMocks();
+      db.prepare('DELETE FROM api_keys WHERE id = ?').run(inserted.lastInsertRowid);
+    }
+  });
+
   it('unknown tool and unknown method return JSON-RPC errors', async () => {
     const tool = await rpc({ jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'rm_rf' } });
     expect(tool.body.error.code).toBe(-32602);

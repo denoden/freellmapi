@@ -11,6 +11,7 @@ import { getCacheStats, clearCache } from '../services/cache.js';
 import { getCompressionStats } from '../services/compression/stats.js';
 import { getQuotaOutlook } from '../services/quota-outlook.js';
 import { sanitizeProviderErrorMessage } from '../lib/error-redaction.js';
+import { assessProviderUrl } from '../lib/url-guard.js';
 import { z } from 'zod';
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -231,6 +232,14 @@ function setStrategy(args: Record<string, unknown>): unknown {
 const DEFAULT_MCP_INFERENCE_TIMEOUT_MS = 120_000;
 const MAX_MCP_INFERENCE_TIMEOUT_MS = 300_000;
 
+// Image limits for ask_freellmapi (see buildMcpImageBlocks below).
+const MAX_MCP_IMAGES = 4;
+const MAX_MCP_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_MCP_IMAGES_TOTAL_BYTES = 15 * 1024 * 1024;
+const MAX_MCP_IMAGE_DATA_URL_CHARS = Math.ceil(MAX_MCP_IMAGE_BYTES / 3) * 4 + 100;
+const MCP_IMAGE_FETCH_TIMEOUT_MS = 20_000;
+const MCP_IMAGE_MIME = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+
 const askFreeLlmApiSchema = z.object({
   prompt: z.string().min(1).max(400_000),
   system: z.string().min(1).max(50_000).optional(),
@@ -238,7 +247,87 @@ const askFreeLlmApiSchema = z.object({
   temperature: z.number().min(0).max(2).optional(),
   max_tokens: z.number().int().min(1).max(32_768).optional(),
   timeout_ms: z.number().int().min(1_000).max(MAX_MCP_INFERENCE_TIMEOUT_MS).optional(),
+  images: z.array(z.string().min(1).max(MAX_MCP_IMAGE_DATA_URL_CHARS)).min(1).max(MAX_MCP_IMAGES).optional(),
 }).strict();
+
+// ── Images for ask_freellmapi ──
+// Each entry is a data:image/...;base64 URL or a public https URL. https
+// images are fetched HERE (not by the upstream provider) so every provider
+// gets inline bytes; the fetch refuses private/loopback/metadata targets and
+// redirects. Size caps apply to the decoded bytes.
+
+function sniffImageMime(buf: Buffer): string | null {
+  if (buf.length >= 8 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf.length >= 6 && (buf.subarray(0, 6).toString('ascii') === 'GIF87a' || buf.subarray(0, 6).toString('ascii') === 'GIF89a')) return 'image/gif';
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  return null;
+}
+
+async function fetchMcpImage(rawUrl: string, index: number, signal: AbortSignal): Promise<Buffer> {
+  const label = `images[${index}]`;
+  let url: URL;
+  try { url = new URL(rawUrl); } catch { throw new Error(`${label}: not a valid URL`); }
+  if (url.protocol !== 'https:') throw new Error(`${label}: only https:// or data:image URLs are accepted`);
+  const verdict = await assessProviderUrl(url.toString(), { blockPrivate: true });
+  if (!verdict.allowed) throw new Error(`${label}: URL blocked (${verdict.reason})`);
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), MCP_IMAGE_FETCH_TIMEOUT_MS);
+  const onAbort = () => controller.abort();
+  signal.addEventListener('abort', onAbort, { once: true });
+  try {
+    const response = await fetch(url, { redirect: 'manual', signal: controller.signal, headers: { Accept: 'image/*' } });
+    if (response.status >= 300 && response.status < 400) throw new Error(`${label}: redirects are not followed; pass the final image URL`);
+    if (!response.ok) throw new Error(`${label}: download failed (HTTP ${response.status})`);
+    const declared = Number(response.headers.get('content-length') ?? '0');
+    if (declared > MAX_MCP_IMAGE_BYTES) throw new Error(`${label}: image is larger than ${MAX_MCP_IMAGE_BYTES} bytes`);
+    if (!response.body) throw new Error(`${label}: empty response`);
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+      total += chunk.byteLength;
+      if (total > MAX_MCP_IMAGE_BYTES) {
+        controller.abort();
+        throw new Error(`${label}: image is larger than ${MAX_MCP_IMAGE_BYTES} bytes`);
+      }
+      chunks.push(Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks);
+  } catch (error: any) {
+    if (error?.name === 'AbortError') throw new Error(`${label}: download timed out or was cancelled`);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+// Turns the tool's images[] into OpenAI image_url content blocks carrying
+// data URLs. The MIME type is taken from the bytes, not from the caller.
+async function buildMcpImageBlocks(images: string[], signal: AbortSignal): Promise<Array<{ type: 'image_url'; image_url: { url: string } }>> {
+  const blocks: Array<{ type: 'image_url'; image_url: { url: string } }> = [];
+  let totalBytes = 0;
+  for (const [index, raw] of images.entries()) {
+    const value = raw.trim();
+    let bytes: Buffer;
+    if (/^data:/i.test(value)) {
+      const match = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([a-z0-9+/=\s]+)$/i.exec(value);
+      if (!match) throw new Error(`images[${index}]: expected data:image/<type>;base64,<data>`);
+      bytes = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+    } else {
+      bytes = await fetchMcpImage(value, index, signal);
+    }
+    if (bytes.length === 0) throw new Error(`images[${index}]: image is empty`);
+    if (bytes.length > MAX_MCP_IMAGE_BYTES) throw new Error(`images[${index}]: image is larger than ${MAX_MCP_IMAGE_BYTES} bytes`);
+    totalBytes += bytes.length;
+    if (totalBytes > MAX_MCP_IMAGES_TOTAL_BYTES) throw new Error(`images: total size is larger than ${MAX_MCP_IMAGES_TOTAL_BYTES} bytes`);
+    const mime = sniffImageMime(bytes);
+    if (!mime || !MCP_IMAGE_MIME.has(mime)) throw new Error(`images[${index}]: only PNG, JPEG, WebP and GIF images are supported`);
+    blocks.push({ type: 'image_url', image_url: { url: `data:${mime};base64,${bytes.toString('base64')}` } });
+  }
+  return blocks;
+}
 
 function mcpDefaultModel(): string {
   const configured = process.env.MCP_INFERENCE_DEFAULT_MODEL?.trim();
@@ -300,9 +389,13 @@ async function askFreeLlmApi(args: Record<string, unknown>, req: Request, res: R
   res.once('close', abortOnDisconnect);
 
   try {
+    const imageBlocks = input.images ? await buildMcpImageBlocks(input.images, controller.signal) : [];
+    const userContent = imageBlocks.length > 0
+      ? [{ type: 'text', text: input.prompt }, ...imageBlocks]
+      : input.prompt;
     const messages = [
       ...(input.system ? [{ role: 'system', content: input.system }] : []),
-      { role: 'user', content: input.prompt },
+      { role: 'user', content: userContent },
     ];
     const response = await fetch(loopbackChatCompletionsUrl(req), {
       method: 'POST',
@@ -430,7 +523,7 @@ const READ_ONLY_LOCAL = { readOnlyHint: true, destructiveHint: false, openWorldH
 const TOOLS: Record<string, McpTool> = {
   ask_freellmapi: {
     title: 'Ask FreeLLMAPI',
-    description: 'Use this when the user explicitly wants a FreeLLMAPI model to answer, analyze, rewrite, summarize, or generate text. Routes through the configured free-provider pool. Defaults to the server\'s MCP_INFERENCE_DEFAULT_MODEL (auto when unset). Returns the answer plus model, routing, cache, execution, and token-usage metadata.',
+    description: 'Use this when the user explicitly wants a FreeLLMAPI model to answer, analyze, rewrite, summarize, or generate text, or to describe or read images passed in images. Routes through the configured free-provider pool. Defaults to the server\'s MCP_INFERENCE_DEFAULT_MODEL (auto when unset). Returns the answer plus model, routing, cache, execution, and token-usage metadata.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -441,6 +534,13 @@ const TOOLS: Record<string, McpTool> = {
         temperature: { type: 'number', minimum: 0, maximum: 2 },
         max_tokens: { type: 'integer', minimum: 1, maximum: 32_768 },
         timeout_ms: { type: 'integer', minimum: 1_000, maximum: MAX_MCP_INFERENCE_TIMEOUT_MS, description: 'Optional request timeout. Defaults to MCP_INFERENCE_TIMEOUT_MS or 120000.' },
+        images: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_MCP_IMAGES,
+          items: { type: 'string', minLength: 1, maxLength: MAX_MCP_IMAGE_DATA_URL_CHARS },
+          description: 'Optional images for vision models (PNG, JPEG, WebP, GIF): each a data:image/<type>;base64,<data> URL or a public https:// URL (fetched by the server, no redirects). Max 4 images, 5 MB each, 15 MB total. The router sends image requests only to vision-capable models.',
+        },
       },
       required: ['prompt'],
     },
