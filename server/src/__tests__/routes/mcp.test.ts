@@ -316,6 +316,35 @@ describe('MCP server (/mcp, stateless Streamable HTTP)', () => {
     expect(tooMany.body.result.content[0].text).toContain('Invalid ask_freellmapi arguments');
   });
 
+  it('ask_freellmapi does not follow image redirects and blocks private targets without the env flag', async () => {
+    delete process.env.FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS;
+    const loopback = await rpc({
+      jsonrpc: '2.0', id: 76, method: 'tools/call',
+      params: { name: 'ask_freellmapi', arguments: { prompt: 'Describe.', images: ['https://10.0.0.5/a.png'] } },
+    });
+    expect(loopback.body.result.content[0].text).toContain('URL blocked (resolves to a private address (10.0.0.5))');
+
+    const originalFetch = global.fetch;
+    vi.spyOn(global, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.startsWith('https://93.184.215.14/')) {
+        expect(init?.redirect).toBe('manual');
+        return new Response(null, { status: 302, headers: { Location: 'https://169.254.169.254/latest' } });
+      }
+      return originalFetch(input, init);
+    });
+    try {
+      const { body } = await rpc({
+        jsonrpc: '2.0', id: 77, method: 'tools/call',
+        params: { name: 'ask_freellmapi', arguments: { prompt: 'Describe.', images: ['https://93.184.215.14/a.png'] } },
+      });
+      expect(body.result.isError).toBe(true);
+      expect(body.result.content[0].text).toContain('redirects are not followed');
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
   it('ask_freellmapi forwards images as image_url content blocks to a vision model', async () => {
     const db = getDb();
     const vision = db.prepare(`

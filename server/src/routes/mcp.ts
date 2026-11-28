@@ -303,21 +303,21 @@ async function fetchMcpImage(rawUrl: string, index: number, signal: AbortSignal)
   }
 }
 
+function decodeMcpImage(value: string, index: number, signal: AbortSignal): Promise<Buffer> {
+  if (!/^data:/i.test(value)) return fetchMcpImage(value, index, signal);
+  const match = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([a-z0-9+/=\s]+)$/i.exec(value);
+  if (!match) return Promise.reject(new Error(`images[${index}]: expected data:image/<type>;base64,<data>`));
+  return Promise.resolve(Buffer.from(match[2].replace(/\s+/g, ''), 'base64'));
+}
+
 // Turns the tool's images[] into OpenAI image_url content blocks carrying
 // data URLs. The MIME type is taken from the bytes, not from the caller.
+// Downloads run in parallel so slow hosts don't eat the inference timeout.
 async function buildMcpImageBlocks(images: string[], signal: AbortSignal): Promise<Array<{ type: 'image_url'; image_url: { url: string } }>> {
+  const decoded = await Promise.all(images.map((raw, index) => decodeMcpImage(raw.trim(), index, signal)));
   const blocks: Array<{ type: 'image_url'; image_url: { url: string } }> = [];
   let totalBytes = 0;
-  for (const [index, raw] of images.entries()) {
-    const value = raw.trim();
-    let bytes: Buffer;
-    if (/^data:/i.test(value)) {
-      const match = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([a-z0-9+/=\s]+)$/i.exec(value);
-      if (!match) throw new Error(`images[${index}]: expected data:image/<type>;base64,<data>`);
-      bytes = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
-    } else {
-      bytes = await fetchMcpImage(value, index, signal);
-    }
+  for (const [index, bytes] of decoded.entries()) {
     if (bytes.length === 0) throw new Error(`images[${index}]: image is empty`);
     if (bytes.length > MAX_MCP_IMAGE_BYTES) throw new Error(`images[${index}]: image is larger than ${MAX_MCP_IMAGE_BYTES} bytes`);
     totalBytes += bytes.length;
